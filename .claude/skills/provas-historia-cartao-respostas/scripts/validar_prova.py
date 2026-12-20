@@ -101,10 +101,9 @@ def main():
 
     if a.gabarito:
         g = json.load(open(a.gabarito, encoding="utf-8"))
-        if g.get("prova_id") != layout["prova_id"]:
-            falhas.append("Gabarito de outra prova.")
-        elif len(g["respostas"]) != layout["questoes"] or any(x not in "ABCD" for x in g["respostas"]):
-            falhas.append("Gabarito não tem uma letra A–D por questão.")
+        erro = ler_cartao.erro_gabarito(g, layout)
+        if erro:
+            falhas.append(erro)
         else:
             ok.append("gabarito confere com o nº de questões")
 

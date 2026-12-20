@@ -242,13 +242,35 @@ def processar(caminho, layout, pagina_forcada=None, pasta_saida=None):
     return res
 
 
+def erro_gabarito(gabarito, layout):
+    if not isinstance(gabarito, dict) or gabarito.get("prova_id") != layout["prova_id"]:
+        return "Gabarito de outra prova ou sem identificação."
+    respostas = gabarito.get("respostas")
+    if (not isinstance(respostas, (list, str)) or len(respostas) != layout["questoes"]
+            or any(letra not in ("A", "B", "C", "D") for letra in respostas)):
+        return "Gabarito não tem uma letra A–D por questão."
+    return None
+
+
 def consolidar(resultados, layout, gabarito=None):
+    if gabarito is not None:
+        erro = erro_gabarito(gabarito, layout)
+        if erro:
+            raise ValueError(erro)
     linhas, pendencias = {}, []
     for r in resultados:
+        if r.get("erro"):
+            pendencias.append(f"{r['arquivo']}: {r['erro']}")
+            continue
+        for alerta in r.get("alertas", []):
+            pendencias.append(f"{r['arquivo']}: {alerta}")
         for n, l in r.get("leituras", {}).items():
             if n in linhas:
                 pendencias.append(f"Questão {n:02d} aparece em mais de uma foto ({r['arquivo']}).")
-            linhas[n] = l
+                # As fotos originais ficam em resultados para conferência.
+                linhas[n] = {"lida": "—", "leitura": "foto duplicada"}
+            else:
+                linhas[n] = l
     faltando = [n for n in range(1, layout["questoes"] + 1) if n not in linhas]
     tabela = []
     acertos = 0
@@ -257,7 +279,7 @@ def consolidar(resultados, layout, gabarito=None):
             tabela.append({"questao": n, "lida": "—", "leitura": "página ausente", "resultado": "revisar"})
             continue
         l = linhas[n]
-        resultado = "—"
+        resultado = "revisar" if l["leitura"] == "foto duplicada" else "—"
         if gabarito:
             if l["leitura"] == "clara":
                 ok = l["lida"] == gabarito["respostas"][n - 1]
@@ -271,10 +293,10 @@ def consolidar(resultados, layout, gabarito=None):
     resumo = {"questoes": layout["questoes"], "paginas_faltando": sorted({p for p, q in layout["por_pagina"].items()
                                                                           if any(int(n) in faltando for n in q)}),
               "pendencias": pendencias,
-              "revisar": [t["questao"] for t in tabela if t["resultado"] == "revisar" or t["leitura"] in ("ambígua", "múltipla marcação")]}
+              "revisar": [t["questao"] for t in tabela if t["leitura"] != "clara"]}
     if gabarito:
         resumo["acertos_claros"] = acertos
-        if gabarito.get("valor") and not resumo["revisar"]:
+        if gabarito.get("valor") and not resumo["revisar"] and not pendencias:
             resumo["nota"] = round(acertos * float(gabarito["valor"]) / layout["questoes"], 2)
         elif gabarito.get("valor"):
             resumo["nota"] = "pendente: há questões para revisão humana"
@@ -291,8 +313,10 @@ def main():
     a = ap.parse_args()
     layout = json.load(open(a.layout, encoding="utf-8"))
     gabarito = json.load(open(a.gabarito, encoding="utf-8")) if a.gabarito else None
-    if gabarito and gabarito.get("prova_id") != layout["prova_id"]:
-        sys.exit("O gabarito é de outra prova. Nada foi corrigido.")
+    if a.gabarito:
+        erro = erro_gabarito(gabarito, layout)
+        if erro:
+            sys.exit(f"{erro} Nada foi corrigido.")
     resultados = [processar(f, layout, a.pagina, a.saida) for f in a.fotos]
     for r in resultados:
         if r.get("erro"):
@@ -307,6 +331,7 @@ def main():
         print(f"{t['questao']:02d}      | {t['lida']:<4} | {t['leitura']} | {t['resultado']}")
     print("\nResumo:", json.dumps(resumo, ensure_ascii=False))
     if a.saida:
+        os.makedirs(a.saida, exist_ok=True)
         with open(os.path.join(a.saida, "leitura.json"), "w", encoding="utf-8") as fh:
             json.dump({"resultados": resultados, "tabela": tabela, "resumo": resumo}, fh, ensure_ascii=False, indent=1, default=str)
 

@@ -97,7 +97,7 @@ Orientação ao professor: uma foto por página, página inteira com os 4 quadra
 4. Cada questão sai como `clara`, `sem marcação`, `múltipla marcação` ou `ambígua`. Só `clara` é comparada com o gabarito; as demais vão para **revisão humana**, nunca viram erro ou acerto em silêncio.
 5. **Abra e olhe cada `conf/*_conferencia.png`** (verde = marcado, laranja = dúvida). Confirme as leituras claras visualmente e descreva as pendentes ao professor.
 6. Sem gabarito do professor: só transcrever as respostas e pedir o gabarito. Nunca deduzir.
-7. A nota só é calculada quando não há pendências; com pendência, sai "pendente".
+7. A nota fica pendente se houver questão sem marcação, ambígua, ausente ou repetida, foto recusada ou alerta de página. Confira as fotos e envie uma única foto válida por página. Em caso de repetição, nenhuma das leituras é escolhida automaticamente.
 
 Formato da entrega:
 ```
@@ -116,8 +116,9 @@ Descreva como "leitura assistida pelo agente", nunca como correção automática
 
 ## Testes
 - `python3 tests/test_ponta_a_ponta.py` — gera, valida, simula aluno + foto e confere bloqueios (outra prova, rodapé cortado, JSON inválido).
+- `python3 tests/test_revisao.py` — confere pendências de leitura, consistência do gabarito e cálculo da nota.
 - `python3 tests/estresse.py 10 1.6` — 10 rodadas de fotos aleatórias com distorção 60% maior; sai 1 se houver leitura clara errada.
-Rode os dois depois de mudar qualquer script ou `layout.py`.
+Rode os três testes depois de mudar qualquer script ou `layout.py`.
 
 ## Entrega mínima
 1. `*_aluno.pdf` com o cabeçalho da escola selecionada e cartão integrado.
