@@ -73,6 +73,8 @@ Definir ano/turma, unidade temática, objeto de conhecimento, quantidade e valor
 - `<base>_layout.json` — geometria do cartão e página de cada questão (sem respostas);
 - `<base>_gabarito_professor.pdf` e `<base>_gabarito.json` — só se houver `correta`.
 
+**Versões contra cola:** `--versoes 2` (até 4) gera as versões A, B… com as alternativas embaralhadas em cada questão; a ordem das questões não muda. Cada versão tem seus arquivos (`<base>_VA_aluno.pdf`, `<base>_VB_gabarito.json`…), mostra "Versão X" no topo e leva a letra no QR. A versão A mantém a ordem original. O sorteio é sempre o mesmo para o mesmo `prova_id` e evita gabarito concentrado. Alternativa que depende da posição ("todas as anteriores", "A e B") exige `"fixar_ordem": true` na questão; o gerador avisa quando desconfia. Distribua as versões alternadas na sala.
+
 Layout gerado:
 - **Página 1:** cabeçalho original; abaixo, título, componente, ano/turma, valor, Nome, Nº, Data; QR de 26 mm à direita com a legenda "Identificação da prova para correção".
 - **Páginas seguintes:** faixa "continuação" com Nome e QR.
@@ -92,7 +94,10 @@ Se algo falhar, corrigir e validar de novo. O validador não compara o cabeçalh
 Orientação ao professor: uma foto por página, página inteira com os 4 quadrados pretos do rodapé, luz uniforme, sem sombra forte nem reflexo.
 
 1. `python3 scripts/ler_cartao.py <base>_layout.json foto1.jpg foto2.jpg ... --gabarito <base>_gabarito.json --saida conf/`
-2. O script decodifica o QR primeiro. QR de outra prova, escola ou nº de questões → interrompe; pedir confirmação. QR ilegível → pedir foto melhor; só use `--pagina N` se a prova for identificada com segurança por título e estrutura.
+   - Aceita também uma **pasta** de fotos (ex.: baixadas do WhatsApp) ou o **PDF da copiadora/scanner** (uma página por imagem).
+   - Com `--saida`, grava `leitura.json`, `resultado.csv` (ponto e vírgula; abre no Excel e no Google Planilhas) e as imagens de conferência.
+   - Prova com versões: use o layout e o gabarito **da versão impressa no topo** da prova do aluno.
+2. O script decodifica o QR primeiro. QR de outra prova, escola, versão ou nº de questões → interrompe; gabarito de outra versão → recusa; pedir confirmação. QR ilegível → pedir foto melhor; só use `--pagina N` se a prova for identificada com segurança por título e estrutura.
 3. Sem os 4 quadrados do cartão → pedir nova foto.
 4. Cada questão sai como `clara`, `sem marcação`, `múltipla marcação` ou `ambígua`. Só `clara` é comparada com o gabarito; as demais vão para **revisão humana**, nunca viram erro ou acerto em silêncio.
 5. **Abra e olhe cada `conf/*_conferencia.png`** (verde = marcado, laranja = dúvida). Confirme as leituras claras visualmente e descreva as pendentes ao professor.
@@ -117,7 +122,7 @@ Descreva como "leitura assistida pelo agente", nunca como correção automática
 - Precisa de `pdftoppm` para validar e para cabeçalho em PDF.
 
 ## Testes
-- `python3 tests/test_ponta_a_ponta.py` — gera, valida, simula aluno + foto e confere bloqueios (outra prova, rodapé cortado, JSON inválido), foto girada 90°/180°/270° e conflito entre fotos repetidas.
+- `python3 tests/test_ponta_a_ponta.py` — gera, valida, simula aluno + foto e confere bloqueios (outra prova, rodapé cortado, JSON inválido), foto girada 90°/180°/270°, conflito entre fotos repetidas, versões A/B (gabarito embaralhado certo, versão trocada recusada, título longo sem cobrir o QR) e PDF escaneado → CSV.
 - `python3 tests/estresse.py 10 1.6` — 10 rodadas de fotos aleatórias com distorção 60% maior; sai 1 se houver leitura clara errada.
 Rode os dois depois de mudar qualquer script ou `layout.py`.
 

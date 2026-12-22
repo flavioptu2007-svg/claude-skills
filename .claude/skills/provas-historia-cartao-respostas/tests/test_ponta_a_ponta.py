@@ -46,14 +46,14 @@ def criar_cabecalho_teste(destino):
     im.save(destino, dpi=(300, 300))
 
 
-def gerar(tmp, spec_extra=None):
+def gerar(tmp, spec_extra=None, args=()):
     spec = json.load(open(os.path.join(RAIZ, "exemplos", "prova_exemplo.json"), encoding="utf-8"))
     if spec_extra:
         spec.update(spec_extra)
     criar_cabecalho_teste(os.path.join(tmp, "cabecalho_teste.png"))
     caminho = os.path.join(tmp, "prova.json")
     json.dump(spec, open(caminho, "w", encoding="utf-8"), ensure_ascii=False)
-    r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "gerar_prova.py"), caminho, "--saida", os.path.join(tmp, "out")],
+    r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "gerar_prova.py"), caminho, "--saida", os.path.join(tmp, "out"), *args],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     base = os.path.join(tmp, "out", spec["arquivo_base"])
@@ -221,6 +221,64 @@ def test_foto_girada_e_fotos_repetidas():
         assert 1 in resumo["revisar"] and isinstance(resumo["nota"], str), resumo
 
 
+def test_versoes_e_planilha():
+    """Versões A/B: alternativas embaralhadas com gabarito certo, título longo não cobre o QR,
+    foto de uma versão não é corrigida com a outra, PDF escaneado vira CSV."""
+    with tempfile.TemporaryDirectory() as tmp:
+        titulo = "Avaliação Trimestral de História — Revolução Industrial, Trabalho Fabril e Movimentos Operários"
+        spec, base = gerar(tmp, {"titulo": titulo}, args=("--versoes", "2"))
+        bA, bB = base + "_VA", base + "_VB"
+        gA = json.load(open(bA + "_gabarito.json", encoding="utf-8"))
+        gB = json.load(open(bB + "_gabarito.json", encoding="utf-8"))
+        assert (gA["versao"], gB["versao"]) == ("A", "B") and gA["respostas"] != gB["respostas"]
+        # A é a ordem original; em B a letra correta aponta para o mesmo texto
+        orig = spec["questoes"]
+        assert gA["respostas"] == [q["correta"] for q in orig]
+        textoB = __import__("pypdf").PdfReader(bB + "_aluno.pdf")
+        textoB = " ".join(p.extract_text() for p in textoB.pages)
+        assert "Versão B" in textoB
+        for v in ("A", "B"):
+            b = base + f"_V{v}"
+            r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "validar_prova.py"), b + "_aluno.pdf",
+                                b + "_layout.json", "--gabarito", b + "_gabarito.json"], capture_output=True, text=True)
+            assert r.returncode == 0, (v, r.stdout)
+        # o embaralhamento preserva a alternativa correta: recria B pela mesma função
+        versoes, _ = gerar_prova.gerar_versoes(spec, 2)
+        for qo, qb, letra in zip(orig, versoes[1]["questoes"], gB["respostas"]):
+            assert sorted(qo["alternativas"]) == sorted(qb["alternativas"])
+            assert qb["alternativas"]["ABCD".index(letra)] == qo["alternativas"]["ABCD".index(qo["correta"])]
+        # aluno da versão B marca as corretas da B; prova escaneada em PDF
+        layB = json.load(open(bB + "_layout.json", encoding="utf-8"))
+        paginas = renderizar(bB + "_aluno.pdf", tmp, "b")
+        imgs = []
+        for p, caminho in enumerate(paginas, 1):
+            img = Image.open(caminho).convert("RGB")
+            for num, caixas in layB["por_pagina"].get(str(p), {}).items():
+                marcar(img, caixas[gB["respostas"][int(num) - 1]], "cheio")
+            imgs.append(img)
+        scan = os.path.join(tmp, "escaneado.pdf")
+        imgs[0].save(scan, save_all=True, append_images=imgs[1:], resolution=DPI)
+        saida = os.path.join(tmp, "leitura")
+        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "ler_cartao.py"), bB + "_layout.json", scan,
+                            "--gabarito", bB + "_gabarito.json", "--saida", saida], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+        linhas = open(os.path.join(saida, "resultado.csv"), encoding="utf-8-sig").read().splitlines()
+        assert linhas[0] == "questao;lida;leitura;resultado"
+        assert all(l.endswith(";clara;correta") for l in linhas[1:1 + spec_q(spec)]), linhas
+        assert "nota;10,0" in linhas, linhas
+        # a mesma foto com o layout/gabarito da versão A: recusada
+        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "ler_cartao.py"), bA + "_layout.json", scan,
+                            "--gabarito", bA + "_gabarito.json"], capture_output=True, text=True)
+        assert r.returncode == 1 and "versão" in r.stdout, r.stdout
+        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "ler_cartao.py"), bB + "_layout.json", scan,
+                            "--gabarito", bA + "_gabarito.json"], capture_output=True, text=True)
+        assert r.returncode != 0 and "versão A" in (r.stdout + r.stderr), r.stdout + r.stderr
+
+
+def spec_q(spec):
+    return len(spec["questoes"])
+
+
 if __name__ == "__main__":
     test_gerar_e_validar()
     print("ok  gerar e validar")
@@ -233,4 +291,6 @@ if __name__ == "__main__":
     print("ok  bloqueios")
     test_foto_girada_e_fotos_repetidas()
     print("ok  foto girada e fotos repetidas")
+    test_versoes_e_planilha()
+    print("ok  versões A/B, PDF escaneado e planilha CSV")
     print("TODOS OS TESTES PASSARAM")

@@ -3,7 +3,13 @@
 identificação e cartão de respostas A–D no rodapé de cada página.
 
 Uso:
-    python3 gerar_prova.py prova.json --saida out/
+    python3 gerar_prova.py prova.json --saida out/ [--versoes 2]
+
+--versoes N (2 a 4) gera as versões A, B, C... com as alternativas embaralhadas
+em cada questão (a ordem das questões não muda). Cada versão tem seus próprios
+arquivos (<base>_VA_aluno.pdf, <base>_VA_gabarito.json...) e o QR leva a letra
+da versão, para o leitor recusar gabarito de outra versão. Questão com
+"fixar_ordem": true (ex.: "todas as anteriores") não é embaralhada.
 
 Saídas (prefixo = campo "arquivo_base" do JSON):
     <base>_aluno.pdf               prova do aluno (quadrados vazios, sem gabarito)
@@ -17,9 +23,11 @@ só a primeira página, e o aviso vai para a saída.
 """
 import argparse
 import copy
+import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -43,8 +51,8 @@ import layout as L  # noqa: E402
 
 LETRAS = L.LETRAS
 CABECALHO_MAX_H = 42.0   # mm
-FAIXA_ID_H = 30.0        # faixa abaixo do cabeçalho: título, campos do aluno e QR
-FAIXA_CONT_H = 30.0      # páginas 2+: faixa de continuação com QR
+FAIXA_ID_H = 33.0        # faixa abaixo do cabeçalho: título, campos do aluno e QR
+FAIXA_CONT_H = 33.0      # páginas 2+: faixa de continuação com QR
 
 
 # ---------------------------------------------------------------- fontes
@@ -99,12 +107,7 @@ def validar_spec(spec):
     if corretas and len(corretas) != len(qs):
         erros.append("Ou todas as questões têm 'correta', ou nenhuma tem.")
     if len(corretas) == len(qs) and qs:
-        cont = {l: corretas.count(l) for l in LETRAS}
-        if max(cont.values()) > -(-len(qs) // 4) + 1:
-            avisos.append(f"Gabarito concentrado: {cont}. Redistribua as letras corretas.")
-        seq = max((len(s) for s in _sequencias(corretas)), default=0)
-        if seq >= 3:
-            avisos.append(f"Há {seq} questões seguidas com a mesma letra correta.")
+        avisos += _avisos_gabarito(corretas)
     return erros, avisos
 
 
@@ -161,6 +164,84 @@ def payload_qr(spec, pagina, total):
              "v": spec.get("versao", "aluno"), "q": len(spec["questoes"]), "a": "ABCD",
              "p": pagina, "n": total}
     return json.dumps(dados, ensure_ascii=False, separators=(",", ":"))
+
+
+def texto_cabe(canv, texto, fonte, tamanho, x, y, largura, minimo=8.0):
+    """Escreve o texto sem passar da largura (mm): reduz a fonte até `minimo` e,
+    se ainda não couber, corta com reticências. Evita invadir o QR."""
+    t = tamanho
+    while t > minimo and pdfmetrics.stringWidth(texto, fonte, t) > largura * mm:
+        t -= 0.5
+    if pdfmetrics.stringWidth(texto, fonte, t) > largura * mm:
+        while texto and pdfmetrics.stringWidth(texto + "…", fonte, t) > largura * mm:
+            texto = texto[:-1]
+        texto = texto.rstrip() + "…"
+    canv.setFont(fonte, t)
+    canv.drawString(x * mm, y * mm, texto)
+
+
+def rotulo_versao(spec):
+    v = str(spec.get("versao") or "")
+    return f"Versão {v}" if len(v) == 1 and v in "ABCD" else None
+
+
+TERMOS_FIXOS = ("todas as anteriores", "nenhuma das anteriores", "todas as alternativas",
+                "as alternativas", "a e b", "b e c", "a e c", "anterior")
+
+
+def _avisos_gabarito(corretas):
+    av = []
+    n = len(corretas)
+    cont = {l: corretas.count(l) for l in LETRAS}
+    if n and max(cont.values()) > -(-n // 4) + 1:
+        av.append(f"Gabarito concentrado: {cont}. Redistribua as letras corretas.")
+    seq = max((len(x) for x in _sequencias(corretas)), default=0)
+    if seq >= 3:
+        av.append(f"Há {seq} questões seguidas com a mesma letra correta.")
+    return av
+
+
+def gerar_versoes(spec, n):
+    """Devolve n cópias da especificação (A = ordem original) com as alternativas
+    embaralhadas. Sorteio determinístico (mesma prova_id, mesmas versões) e
+    escolhido entre várias tentativas para não concentrar o gabarito."""
+    versoes, avisos = [], []
+    for k, letra in enumerate(LETRAS[:n]):
+        if k == 0:
+            nova = copy.deepcopy(spec)
+            nova["versao"] = letra
+            versoes.append(nova)
+            continue
+        melhor = None
+        for tentativa in range(300):
+            semente = int(hashlib.sha256(f"{spec['prova_id']}|{letra}|{tentativa}".encode()).hexdigest()[:12], 16)
+            rng = random.Random(semente)
+            nova = copy.deepcopy(spec)
+            nova["versao"] = letra
+            for q in nova["questoes"]:
+                if q.get("fixar_ordem"):
+                    continue
+                ordem = list(range(4))
+                rng.shuffle(ordem)
+                correta = LETRAS.index(q["correta"])
+                q["alternativas"] = [q["alternativas"][i] for i in ordem]
+                q["correta"] = LETRAS[ordem.index(correta)]
+            corretas = [q["correta"] for q in nova["questoes"]]
+            # versão diferente das anteriores e gabarito equilibrado
+            if any(corretas == [q["correta"] for q in v["questoes"]] for v in versoes):
+                continue
+            nota = len(_avisos_gabarito(corretas))
+            if melhor is None or nota < melhor[0]:
+                melhor = (nota, nova)
+            if nota == 0:
+                break
+        versoes.append(melhor[1])
+    for i, q in enumerate(spec["questoes"], 1):
+        texto = " ".join(str(a).lower() for a in q["alternativas"])
+        if not q.get("fixar_ordem") and any(t in texto for t in TERMOS_FIXOS):
+            avisos.append(f"Questão {i}: alternativa parece depender da posição (\"anterior\", \"A e B\"...). "
+                          "Confira as versões ou marque \"fixar_ordem\": true.")
+    return versoes, avisos
 
 
 def desenhar_qr(canv, texto, x, y, lado):
@@ -260,12 +341,12 @@ class Prova:
         legenda_qr(canv, self.f, qr_x + L.QR_LADO / 2, topo - L.QR_LADO)
         larg = L.LARGURA_UTIL - L.QR_LADO - 4
         x = L.MARGEM_X
-        canv.setFont(self.fb, 12.5)
-        canv.drawString(x * mm, (topo - 5) * mm, s["titulo"])
-        canv.setFont(self.f, 10)
+        texto_cabe(canv, s["titulo"], self.fb, 12.5, x, topo - 5, larg)
         linha2 = " · ".join(v for v in (f"Componente: História", s.get("ano_turma"), s.get("trimestre"),
-                                        f"Valor: {s['valor']}" if s.get("valor") else None) if v)
-        canv.drawString(x * mm, (topo - 11) * mm, linha2)
+                                        f"Valor: {s['valor']}" if s.get("valor") else None,
+                                        rotulo_versao(s)) if v)
+        texto_cabe(canv, linha2, self.f, 10, x, topo - 11, larg)
+        canv.setFont(self.f, 10)
         canv.setLineWidth(0.8)
         y = topo - 19
         canv.drawString(x * mm, y * mm, "Nome:")
@@ -276,7 +357,7 @@ class Prova:
         canv.drawString((x + 26) * mm, y * mm, "Data:")
         canv.line((x + 37) * mm, (y - 0.8) * mm, (x + 62) * mm, (y - 0.8) * mm)
         if s.get("professor"):
-            canv.drawString((x + 66) * mm, y * mm, f"Prof.: {s['professor']}")
+            texto_cabe(canv, f"Prof.: {s['professor']}", self.f, 10, x + 66, y, larg - 66)
 
     def faixa_continuacao(self, canv, topo, p):
         s = self.spec
@@ -284,8 +365,9 @@ class Prova:
         qr_x = L.MARGEM_X + L.LARGURA_UTIL - qr_lado
         desenhar_qr(canv, payload_qr(s, p, self.total_paginas), qr_x, topo - qr_lado, qr_lado)
         legenda_qr(canv, self.f, qr_x + qr_lado / 2, topo - qr_lado)
-        canv.setFont(self.fb, 11)
-        canv.drawString(L.MARGEM_X * mm, (topo - 5) * mm, f"{s['titulo']} — continuação")
+        extra = f" · {rotulo_versao(s)}" if rotulo_versao(s) else ""
+        texto_cabe(canv, f"{s['titulo']} — continuação{extra}", self.fb, 11, L.MARGEM_X, topo - 5,
+                   qr_x - 4 - L.MARGEM_X)
         canv.setFont(self.f, 10)
         canv.drawString(L.MARGEM_X * mm, (topo - 13) * mm, "Nome:")
         canv.setLineWidth(0.8)
@@ -357,10 +439,45 @@ class Prova:
         return mapa
 
 
+def gerar_uma(spec, saida, nome_base, fonte, fonte_b, cab):
+    """Gera PDF do aluno, layout e (se houver) gabarito de uma versão."""
+    cab_img, cab_w, cab_h = cab
+    base = os.path.join(saida, nome_base)
+    prova = Prova(spec, cab_img, cab_w, cab_h, fonte, fonte_b)
+    mapa = prova.construir(base + "_aluno.pdf")
+    layout = {
+        "schema": "historia-prova-layout-v1",
+        "prova_id": spec["prova_id"],
+        "escola_id": spec["escola_id"],
+        "versao": spec.get("versao", "aluno"),
+        "questoes": len(spec["questoes"]),
+        "paginas": prova.total_paginas,
+        "pagina_mm": [L.PAGE_W, L.PAGE_H],
+        "fiduciais_mm": L.centros_fiduciais(),
+        "fiducial_lado_mm": L.FIDUCIAL,
+        "por_pagina": {},
+    }
+    for p, nums in mapa.items():
+        caixas, *_ = L.caixas_da_pagina(nums)
+        layout["por_pagina"][str(p)] = {str(n): {k: list(v) for k, v in info["caixas"].items()} for n, info in caixas.items()}
+    with open(base + "_layout.json", "w", encoding="utf-8") as fh:
+        json.dump(layout, fh, ensure_ascii=False, indent=1)
+    gerados = [base + "_aluno.pdf", base + "_layout.json"]
+    if all("correta" in q for q in spec["questoes"]):
+        gab = {"prova_id": spec["prova_id"], "versao": layout["versao"], "valor": spec.get("valor"),
+               "respostas": [q["correta"] for q in spec["questoes"]]}
+        with open(base + "_gabarito.json", "w", encoding="utf-8") as fh:
+            json.dump(gab, fh, ensure_ascii=False, indent=1)
+        gerar_gabarito_pdf(spec, base + "_gabarito_professor.pdf", fonte, fonte_b)
+        gerados += [base + "_gabarito_professor.pdf", base + "_gabarito.json"]
+    return gerados, mapa
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("spec")
     ap.add_argument("--saida", default="saida")
+    ap.add_argument("--versoes", type=int, default=1, help="1 (padrão) ou 2 a 4 versões com alternativas embaralhadas")
     a = ap.parse_args()
 
     with open(a.spec, encoding="utf-8") as fh:
@@ -374,52 +491,45 @@ def main():
             q["imagem"] = os.path.join(base_dir, q["imagem"])
 
     erros, avisos = validar_spec(spec)
+    if not 1 <= a.versoes <= 4:
+        erros.append("--versoes deve ser de 1 a 4.")
+    if a.versoes > 1 and not all("correta" in q for q in spec.get("questoes") or [{}]):
+        erros.append("Para gerar versões, todas as questões precisam de 'correta' (senão não há gabarito de cada versão).")
     if erros:
         print("ERROS — nada foi gerado:")
         for e in erros:
             print("  -", e)
         sys.exit(2)
 
+    if a.versoes > 1:
+        specs, av_v = gerar_versoes(spec, a.versoes)
+        avisos = [v for v in avisos if not v.startswith(("Gabarito concentrado", "Há "))] + av_v
+        for v in specs:
+            avisos += [f"Versão {v['versao']}: {x}" for x in _avisos_gabarito([q["correta"] for q in v["questoes"]])]
+        nomes = [f"{spec['arquivo_base']}_V{v['versao']}" for v in specs]
+    else:
+        specs, nomes = [spec], [spec["arquivo_base"]]
+
     os.makedirs(a.saida, exist_ok=True)
     fonte, fonte_b, av_f = registrar_fontes()
     avisos += av_f
+    gerados, paginacoes = [], {}
     with tempfile.TemporaryDirectory() as tmp:
         cab_img, cab_w, cab_h, av_c = carregar_cabecalho(spec["cabecalho"], tmp)
         avisos += av_c
-        base = os.path.join(a.saida, spec["arquivo_base"])
-        prova = Prova(spec, cab_img, cab_w, cab_h, fonte, fonte_b)
-        mapa = prova.construir(base + "_aluno.pdf")
-
-    layout = {
-        "schema": "historia-prova-layout-v1",
-        "prova_id": spec["prova_id"],
-        "escola_id": spec["escola_id"],
-        "questoes": len(spec["questoes"]),
-        "paginas": prova.total_paginas,
-        "pagina_mm": [L.PAGE_W, L.PAGE_H],
-        "fiduciais_mm": L.centros_fiduciais(),
-        "fiducial_lado_mm": L.FIDUCIAL,
-        "por_pagina": {},
-    }
-    for p, nums in mapa.items():
-        caixas, *_ = L.caixas_da_pagina(nums)
-        layout["por_pagina"][str(p)] = {str(n): {k: list(v) for k, v in info["caixas"].items()} for n, info in caixas.items()}
-    with open(base + "_layout.json", "w", encoding="utf-8") as fh:
-        json.dump(layout, fh, ensure_ascii=False, indent=1)
-
-    gerados = [base + "_aluno.pdf", base + "_layout.json"]
-    if all("correta" in q for q in spec["questoes"]):
-        gab = {"prova_id": spec["prova_id"], "valor": spec.get("valor"),
-               "respostas": [q["correta"] for q in spec["questoes"]]}
-        with open(base + "_gabarito.json", "w", encoding="utf-8") as fh:
-            json.dump(gab, fh, ensure_ascii=False, indent=1)
-        gerar_gabarito_pdf(spec, base + "_gabarito_professor.pdf", fonte, fonte_b)
-        gerados += [base + "_gabarito_professor.pdf", base + "_gabarito.json"]
+        for v, nome in zip(specs, nomes):
+            g, mapa = gerar_uma(v, a.saida, nome, fonte, fonte_b, (cab_img, cab_w, cab_h))
+            gerados += g
+            paginacoes[v.get("versao", "aluno")] = {p: f"{n[0]}–{n[-1]}" for p, n in mapa.items()}
 
     print("Gerado:")
     for g in gerados:
         print("  ", g)
-    print("Questões por página:", {p: f"{n[0]}–{n[-1]}" for p, n in mapa.items()})
+    for v, pag in paginacoes.items():
+        print(f"Questões por página{'' if len(paginacoes) == 1 else f' (versão {v})'}:", pag)
+    if len(specs) > 1:
+        print("Gabaritos:", " | ".join(f"{v['versao']}: " + "".join(q["correta"] for q in v["questoes"]) for v in specs))
+        print("Distribua as versões alternadas (vizinhos com versões diferentes).")
     if avisos:
         print("AVISOS:")
         for v in avisos:
@@ -440,11 +550,12 @@ def gerar_gabarito_pdf(spec, destino, f, fb):
     t.setStyle(TableStyle([("FONTNAME", (0, 0), (-1, -1), f), ("GRID", (0, 0), (-1, -1), 0.6, (0, 0, 0)), ("VALIGN", (0, 0), (-1, -1), "TOP"),
                            ("BACKGROUND", (0, 0), (-1, 0), (0.88, 0.88, 0.88))]))
     titulo = ParagraphStyle("t", fontName=fb, fontSize=13, leading=16)
+    rv = rotulo_versao(spec)
     doc = SimpleDocTemplate(destino, pagesize=(L.PAGE_W * mm, L.PAGE_H * mm),
                             leftMargin=L.MARGEM_X * mm, rightMargin=L.MARGEM_X * mm,
                             topMargin=L.MARGEM_TOPO * mm, bottomMargin=L.MARGEM_BASE * mm, initialFontName=f)
     seq = " ".join(f"{i:02d}-{q['correta']}" for i, q in enumerate(spec["questoes"], 1))
-    doc.build([Paragraph(f"GABARITO DO PROFESSOR — {escape(spec['titulo'])}", titulo),
+    doc.build([Paragraph(f"GABARITO DO PROFESSOR — {escape(spec['titulo'])}" + (f" — {rv.upper()}" if rv else ""), titulo),
                Paragraph(f"{escape(spec['prova_id'])} · {escape(spec.get('ano_turma', ''))} · não entregar aos estudantes", st),
                Spacer(1, 4), Paragraph(seq, stb), Spacer(1, 6), t])
 

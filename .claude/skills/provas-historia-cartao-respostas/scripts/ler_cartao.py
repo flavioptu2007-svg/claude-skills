@@ -2,9 +2,14 @@
 """Leitura ASSISTIDA do cartão de respostas a partir de fotos ou escaneamentos.
 
 Uso:
-    python3 ler_cartao.py prova_layout.json foto1.jpg [foto2.jpg ...]
+    python3 ler_cartao.py prova_layout.json foto1.jpg [foto2.jpg ... | pasta/ | escaneado.pdf]
                           [--gabarito prova_gabarito.json] [--saida pasta]
                           [--pagina N]   # só se o QR estiver ilegível e a página for certa
+
+Entradas: fotos (jpg, png, webp...), uma pasta com as fotos (ex.: baixadas do
+WhatsApp) ou o PDF da copiadora/scanner (cada página vira uma imagem a 200 dpi).
+Com --saida grava leitura.json, resultado.csv (abre no Excel / Planilhas) e as
+imagens de conferência. Sai com código 1 se alguma foto não pôde ser lida.
 
 O script NÃO é corretor automático. Ele:
   1. decodifica o QR e confere prova, escola, versão e página;
@@ -16,10 +21,14 @@ Toda leitura que não for "clara" vai para revisão humana; nunca vira acerto
 ou erro em silêncio. Sem gabarito, só transcreve.
 """
 import argparse
+import csv
 import itertools
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 
 import cv2
 import numpy as np
@@ -209,6 +218,9 @@ def processar(caminho, layout, pagina_forcada=None, pasta_saida=None):
     if qr and qr.get("prova_id"):
         divergencias = [k for k in ("prova_id", "escola_id", "questoes")
                         if str(qr.get(k)) != str(layout.get(k))]
+        # versão só é conferida quando o layout registra uma (layouts antigos não têm)
+        if layout.get("versao") and str(qr.get("versao")) != str(layout["versao"]):
+            divergencias.append(f"versão: foto {qr.get('versao')}, layout {layout['versao']}")
         if divergencias:
             res["erro"] = f"QR de outra prova ({', '.join(divergencias)} divergente). Correção interrompida: confirme a prova."
             return res
@@ -296,10 +308,50 @@ def consolidar(resultados, layout, gabarito=None):
     return tabela, resumo
 
 
+EXT_IMAGEM = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+
+
+def expandir_entradas(entradas, tmpdir):
+    """Pastas viram a lista de imagens dentro delas; PDFs viram uma imagem por página."""
+    arquivos, avisos = [], []
+    for e in entradas:
+        if os.path.isdir(e):
+            achados = sorted(os.path.join(e, f) for f in os.listdir(e) if f.lower().endswith(EXT_IMAGEM))
+            if not achados:
+                avisos.append(f"Pasta sem imagens: {e}")
+            arquivos += achados
+        elif e.lower().endswith(".pdf"):
+            if not shutil.which("pdftoppm"):
+                avisos.append(f"{e}: ler PDF exige o pdftoppm (poppler-utils). Envie as páginas como imagem.")
+                continue
+            prefixo = os.path.join(tmpdir, os.path.splitext(os.path.basename(e))[0])
+            subprocess.run(["pdftoppm", "-r", "200", "-png", e, prefixo], check=True)
+            arquivos += sorted(os.path.join(tmpdir, f) for f in os.listdir(tmpdir)
+                               if f.startswith(os.path.basename(prefixo) + "-") and f.endswith(".png"))
+        else:
+            arquivos.append(e)
+    return arquivos, avisos
+
+
+def gravar_csv(caminho, tabela, resumo):
+    """CSV com ponto e vírgula e BOM: abre direto no Excel em português e no Google Planilhas."""
+    with open(caminho, "w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh, delimiter=";")
+        w.writerow(["questao", "lida", "leitura", "resultado"])
+        for t in tabela:
+            w.writerow([t["questao"], t["lida"], t["leitura"], t["resultado"]])
+        w.writerow([])
+        if "acertos_claros" in resumo:
+            w.writerow(["acertos_claros", resumo["acertos_claros"]])
+        if "nota" in resumo:
+            w.writerow(["nota", str(resumo["nota"]).replace(".", ",")])
+        w.writerow(["revisar", " ".join(f"{q:02d}" for q in resumo["revisar"]) or "—"])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("layout")
-    ap.add_argument("fotos", nargs="+")
+    ap.add_argument("fotos", nargs="+", help="fotos, pasta de fotos ou PDF escaneado")
     ap.add_argument("--gabarito")
     ap.add_argument("--saida")
     ap.add_argument("--pagina", type=int)
@@ -308,22 +360,36 @@ def main():
     gabarito = json.load(open(a.gabarito, encoding="utf-8")) if a.gabarito else None
     if gabarito and gabarito.get("prova_id") != layout["prova_id"]:
         sys.exit("O gabarito é de outra prova. Nada foi corrigido.")
-    resultados = [processar(f, layout, a.pagina, a.saida) for f in a.fotos]
+    if gabarito and gabarito.get("versao") and layout.get("versao") and gabarito["versao"] != layout["versao"]:
+        sys.exit(f"O gabarito é da versão {gabarito['versao']} e o layout da versão {layout['versao']}. Nada foi corrigido.")
+    with tempfile.TemporaryDirectory() as tmp:
+        fotos, avisos = expandir_entradas(a.fotos, tmp)
+        for av in avisos:
+            print("ALERTA:", av)
+        if not fotos:
+            sys.exit("Nenhuma imagem para ler.")
+        resultados = [processar(f, layout, a.pagina, a.saida) for f in fotos]
     for r in resultados:
         if r.get("erro"):
             print(f"[{r['arquivo']}] ERRO: {r['erro']}")
         for al in r.get("alertas", []):
             print(f"[{r['arquivo']}] ALERTA: {al}")
         if r.get("qr"):
-            print(f"[{r['arquivo']}] QR: prova {r['qr'].get('prova_id')} · {r['qr'].get('escola_id')} · página {r.get('pagina')}")
+            print(f"[{r['arquivo']}] QR: prova {r['qr'].get('prova_id')} · {r['qr'].get('escola_id')}"
+                  f" · versão {r['qr'].get('versao')} · página {r.get('pagina')}")
     tabela, resumo = consolidar(resultados, layout, gabarito)
     print("\nQuestão | Lida | Leitura | Resultado")
     for t in tabela:
         print(f"{t['questao']:02d}      | {t['lida']:<4} | {t['leitura']} | {t['resultado']}")
     print("\nResumo:", json.dumps(resumo, ensure_ascii=False))
     if a.saida:
+        os.makedirs(a.saida, exist_ok=True)
         with open(os.path.join(a.saida, "leitura.json"), "w", encoding="utf-8") as fh:
             json.dump({"resultados": resultados, "tabela": tabela, "resumo": resumo}, fh, ensure_ascii=False, indent=1, default=str)
+        gravar_csv(os.path.join(a.saida, "resultado.csv"), tabela, resumo)
+        print("Gravado:", os.path.join(a.saida, "leitura.json"), "e", os.path.join(a.saida, "resultado.csv"))
+    if any(r.get("erro") for r in resultados):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
