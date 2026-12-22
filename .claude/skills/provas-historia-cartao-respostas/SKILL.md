@@ -111,11 +111,13 @@ Descreva como "leitura assistida pelo agente", nunca como correção automática
 ## Limites conhecidos
 - Testado com fotos **simuladas** (perspectiva, rotação, sombra, desfoque, ruído, JPEG): 60 fotos, 160 marcações, nenhuma leitura errada. Ainda não testado com fotos reais de celular: nas primeiras correções, confira todas as leituras na imagem de conferência.
 - Marca em X ou risco fraco pode ir para revisão em vez de leitura clara (por segurança).
+- Foto de lado ou de cabeça para baixo é endireitada pela orientação do QR (aviso "Foto girada"). Com QR ilegível e `--pagina`, não há como conferir a orientação: peça a foto em pé.
+- A mesma página fotografada duas vezes com leituras diferentes vira "conflito entre fotos" e vai para revisão.
 - Mais de 9 questões começando na mesma página dá erro: aumente o texto das questões ou divida a prova.
 - Precisa de `pdftoppm` para validar e para cabeçalho em PDF.
 
 ## Testes
-- `python3 tests/test_ponta_a_ponta.py` — gera, valida, simula aluno + foto e confere bloqueios (outra prova, rodapé cortado, JSON inválido).
+- `python3 tests/test_ponta_a_ponta.py` — gera, valida, simula aluno + foto e confere bloqueios (outra prova, rodapé cortado, JSON inválido), foto girada 90°/180°/270° e conflito entre fotos repetidas.
 - `python3 tests/estresse.py 10 1.6` — 10 rodadas de fotos aleatórias com distorção 60% maior; sai 1 se houver leitura clara errada.
 Rode os dois depois de mudar qualquer script ou `layout.py`.
 

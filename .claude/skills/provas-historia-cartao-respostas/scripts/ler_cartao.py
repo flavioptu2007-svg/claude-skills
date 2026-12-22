@@ -59,17 +59,24 @@ def _variantes(cinza):
 
 
 def ler_qr(img):
+    """Devolve (dados, giro): giro é o ângulo do QR na foto, arredondado para
+    0, 90, 180 ou 270 graus (sentido horário). Sem QR: (None, None)."""
     if zxingcpp is None:
-        return None
+        return None, None
     for escala in (1.0, 1.5, 2.0, 0.6):
         base = img if escala == 1.0 else cv2.resize(img, None, fx=escala, fy=escala, interpolation=cv2.INTER_CUBIC)
         for im in _variantes(base):
             for r in zxingcpp.read_barcodes(im, formats=zxingcpp.BarcodeFormat.QRCode, try_rotate=True):
+                giro = int(round(getattr(r, "rotation", 0) / 90.0)) % 4 * 90
                 try:
-                    return expandir_qr(json.loads(r.text))
+                    return expandir_qr(json.loads(r.text)), giro
                 except ValueError:
-                    return {"_texto": r.text}
-    return None
+                    return {"_texto": r.text}, giro
+    return None, None
+
+
+# Gira a foto de volta para a posição em pé, a partir do ângulo do QR.
+DESFAZER_GIRO = {90: cv2.ROTATE_90_COUNTERCLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_CLOCKWISE}
 
 
 def normalizar_luz(cinza):
@@ -193,8 +200,12 @@ def processar(caminho, layout, pagina_forcada=None, pasta_saida=None):
     if img is None:
         return {"arquivo": caminho, "erro": "imagem ilegível"}
     cinza = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    qr = ler_qr(cinza)
+    qr, giro = ler_qr(cinza)
     res = {"arquivo": os.path.basename(caminho), "qr": qr, "alertas": []}
+    if giro in DESFAZER_GIRO:
+        # Sem isto, uma foto de cabeça para baixo troca A↔D e B↔C sem nenhum erro aparente.
+        cinza = cv2.rotate(cinza, DESFAZER_GIRO[giro])
+        res["alertas"].append(f"Foto girada {giro}°: endireitada pela orientação do QR.")
     if qr and qr.get("prova_id"):
         divergencias = [k for k in ("prova_id", "escola_id", "questoes")
                         if str(qr.get(k)) != str(layout.get(k))]
@@ -206,7 +217,8 @@ def processar(caminho, layout, pagina_forcada=None, pasta_saida=None):
             res["alertas"].append(f"--pagina {pagina_forcada} ignorado: o QR diz página {pagina}.")
     elif pagina_forcada:
         pagina = pagina_forcada
-        res["alertas"].append("QR ilegível: página informada manualmente. Confirme que a foto é desta prova.")
+        res["alertas"].append("QR ilegível: página informada manualmente. Confirme que a foto é desta prova "
+                              "e que está em pé (sem o QR não há como conferir a orientação).")
     else:
         res["erro"] = "QR ilegível. Peça foto melhor ou informe --pagina se a prova for identificada com segurança."
         return res
@@ -248,6 +260,8 @@ def consolidar(resultados, layout, gabarito=None):
         for n, l in r.get("leituras", {}).items():
             if n in linhas:
                 pendencias.append(f"Questão {n:02d} aparece em mais de uma foto ({r['arquivo']}).")
+                if (linhas[n]["lida"], linhas[n]["leitura"]) != (l["lida"], l["leitura"]):
+                    l = dict(l, lida=f"{linhas[n]['lida']}≠{l['lida']}", leitura="conflito entre fotos")
             linhas[n] = l
     faltando = [n for n in range(1, layout["questoes"] + 1) if n not in linhas]
     tabela = []
@@ -271,7 +285,8 @@ def consolidar(resultados, layout, gabarito=None):
     resumo = {"questoes": layout["questoes"], "paginas_faltando": sorted({p for p, q in layout["por_pagina"].items()
                                                                           if any(int(n) in faltando for n in q)}),
               "pendencias": pendencias,
-              "revisar": [t["questao"] for t in tabela if t["resultado"] == "revisar" or t["leitura"] in ("ambígua", "múltipla marcação")]}
+              "revisar": [t["questao"] for t in tabela if t["resultado"] == "revisar"
+                          or t["leitura"] in ("ambígua", "múltipla marcação", "conflito entre fotos")]}
     if gabarito:
         resumo["acertos_claros"] = acertos
         if gabarito.get("valor") and not resumo["revisar"]:

@@ -194,6 +194,33 @@ def test_bloqueios():
         assert any("4 alternativas" in e for e in erros) and any("cabeçalho" in e for e in erros), erros
 
 
+def test_foto_girada_e_fotos_repetidas():
+    """Foto de lado ou de cabeça para baixo não pode trocar A↔D / B↔C em silêncio;
+    duas fotos da mesma página com leituras diferentes vão para revisão."""
+    with tempfile.TemporaryDirectory() as tmp:
+        spec, base = gerar(tmp)
+        layout = json.load(open(base + "_layout.json", encoding="utf-8"))
+        img = Image.open(renderizar(base + "_aluno.pdf", tmp)[0]).convert("RGB")
+        marcadas = {"1": "C", "2": "A", "3": "D"}
+        for num, letra in marcadas.items():
+            marcar(img, layout["por_pagina"]["1"][num][letra], "cheio")
+        foto = foto_celular(img, 0.5)
+        for nome, giro in (("90", cv2.ROTATE_90_CLOCKWISE), ("180", cv2.ROTATE_180),
+                           ("270", cv2.ROTATE_90_COUNTERCLOCKWISE)):
+            caminho = os.path.join(tmp, f"girada_{nome}.jpg")
+            cv2.imwrite(caminho, cv2.rotate(foto, giro))
+            r = ler_cartao.processar(caminho, layout)
+            assert not r.get("erro"), (nome, r)
+            lidas = {str(n): (l["lida"], l["leitura"]) for n, l in r["leituras"].items()}
+            assert lidas == {n: (l, "clara") for n, l in marcadas.items()}, (nome, lidas)
+            assert any("girada" in a for a in r["alertas"]), (nome, r["alertas"])
+        a = {"arquivo": "a.jpg", "leituras": {1: {"lida": "C", "leitura": "clara", "preenchimento": {}}}}
+        b = {"arquivo": "b.jpg", "leituras": {1: {"lida": "D", "leitura": "clara", "preenchimento": {}}}}
+        tabela, resumo = ler_cartao.consolidar([a, b], layout, {"respostas": ["C"] * layout["questoes"], "valor": 10})
+        assert tabela[0]["leitura"] == "conflito entre fotos" and tabela[0]["resultado"] == "revisar", tabela[0]
+        assert 1 in resumo["revisar"] and isinstance(resumo["nota"], str), resumo
+
+
 if __name__ == "__main__":
     test_gerar_e_validar()
     print("ok  gerar e validar")
@@ -204,4 +231,6 @@ if __name__ == "__main__":
     print("    resumo:", json.dumps(resumo, ensure_ascii=False))
     test_bloqueios()
     print("ok  bloqueios")
+    test_foto_girada_e_fotos_repetidas()
+    print("ok  foto girada e fotos repetidas")
     print("TODOS OS TESTES PASSARAM")
